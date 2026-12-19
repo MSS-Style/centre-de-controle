@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+/* Thème voyage : océan, sable, terracotta, lagon, coucher de soleil */
+@theme {
+  --color-ocean-50: #eef7fa;
+  --color-ocean-100: #d3eaf2;
+  --color-ocean-500: #1b7a9c;
+  --color-ocean-700: #0e5e7b;
+  --color-ocean-900: #0a3a4d;
+
+  --color-sand-50: #fbf7f0;
+  --color-sand-100: #f4e9d8;
+  --color-sand-200: #eadbc2;
+
+  --color-terracotta-400: #dc8259;
+  --color-terracotta-500: #c8643b;
+  --color-terracotta-600: #a94f2b;
+
+  --color-lagoon-400: #4cc0b5;
+  --color-lagoon-500: #2ba39a;
+  --color-lagoon-700: #1d756e;
+
+  --color-sunset-from: #f6a93b;
+  --color-sunset-via: #e4572e;
+  --color-sunset-to: #b8336a;
+
+  --color-ink: #1f2a30;
+  --color-muted: #5f6f76;
+
+  --font-sans: var(--font-nunito), ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  background: var(--color-sand-50);
+  color: var(--color-ink);
+}
+
+.bg-sunset {
+  background-image: linear-gradient(120deg, var(--color-sunset-from), var(--color-sunset-via) 55%, var(--color-sunset-to));
+}

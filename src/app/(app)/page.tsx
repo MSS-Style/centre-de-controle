@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Suspense } from "react";
 import { ArrowRight, CalendarDays, CheckCircle2, Circle, Dumbbell, FolderKanban, ListTodo, Mail } from "lucide-react";
 import { getCurrentUser } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
@@ -18,7 +19,7 @@ export default async function TodayPage() {
   const tomorrow = addDays(today, 1);
   const longToday = new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "Europe/Paris" }).format(new Date());
 
-  const [planning, tasksRes, projectsRes, emails] = await Promise.all([
+  const [planning, tasksRes, projectsRes] = await Promise.all([
     getPlanning(today, tomorrow, user.id, user.displayName),
     supabase
       .from("tasks")
@@ -33,7 +34,6 @@ export default async function TodayPage() {
       .eq("status", "active")
       .order("position")
       .limit(6),
-    listEmailsToHandle(),
   ]);
 
   const todayItems = itemsOn(planning.items, today);
@@ -43,23 +43,6 @@ export default async function TodayPage() {
 
   // Tâches urgentes : en retard, pour aujourd'hui, ou priorité haute.
   const urgent = (tasksRes.data ?? []).filter((t) => (t.due_date && t.due_date <= today) || t.priority === 1).slice(0, 6);
-
-  // Emails : on retire ceux déjà marqués « traité ».
-  let emailCount = 0;
-  let emailTop: { threadId: string; subject: string; fromName: string; link: string }[] = [];
-  if (emails.status === "ok" && emails.items.length > 0) {
-    const { data: states } = await supabase
-      .from("email_states")
-      .select("thread_id, handled_at")
-      .in("thread_id", emails.items.map((i) => i.threadId));
-    const handled = new Map((states ?? []).map((s) => [s.thread_id, s.handled_at as string | null]));
-    const todo = emails.items.filter((i) => {
-      const h = handled.get(i.threadId);
-      return !(h && new Date(h).getTime() >= new Date(i.date).getTime());
-    });
-    emailCount = todo.length;
-    emailTop = todo.slice(0, 3);
-  }
 
   return (
     <>
@@ -143,29 +126,10 @@ export default async function TodayPage() {
 
         {/* ---------- Emails ---------- */}
         <Card title="Emails à traiter" icon={<Mail className="h-5 w-5" />} href="/emails" more="Emails">
-          {emails.status === "not_connected" || emails.status === "needs_gmail" ? (
-            <Empty>Connecte Gmail depuis la page Emails pour voir ceux qui attendent ta réponse.</Empty>
-          ) : emails.status === "error" ? (
-            <Empty>{emails.message}</Empty>
-          ) : emailCount === 0 ? (
-            <Empty>Aucun email n&apos;attend ta réponse. 🏝️</Empty>
-          ) : (
-            <>
-              <p className="mb-2 text-sm text-muted">
-                <span className="text-2xl font-extrabold text-ocean-900">{emailCount}</span> email{emailCount > 1 ? "s" : ""} attend
-                {emailCount > 1 ? "ent" : ""} ta réponse
-              </p>
-              <ul className="space-y-1 text-sm">
-                {emailTop.map((e) => (
-                  <li key={e.threadId} className="truncate">
-                    <a href={e.link} target="_blank" rel="noreferrer" className="hover:underline">
-                      <span className="font-semibold">{e.fromName}</span> · {e.subject}
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
+          {/* Gmail peut être lent : le reste de la page s'affiche sans l'attendre. */}
+          <Suspense fallback={<Empty>Lecture de tes emails…</Empty>}>
+            <EmailsBlock />
+          </Suspense>
         </Card>
 
         {/* ---------- Projets ---------- */}
@@ -272,5 +236,54 @@ function AgendaRow({ it }: { it: PlanningItem }) {
         {it.type === "echeance" ? <CheckCircle2 className="h-4 w-4 text-lagoon-700" /> : null}
       </RowLink>
     </li>
+  );
+}
+
+async function EmailsBlock() {
+  const supabase = await createClient();
+  const emails = await listEmailsToHandle();
+  // Emails : on retire ceux déjà marqués « traité ».
+  let emailCount = 0;
+  let emailTop: { threadId: string; subject: string; fromName: string; link: string }[] = [];
+  if (emails.status === "ok" && emails.items.length > 0) {
+    const { data: states } = await supabase
+      .from("email_states")
+      .select("thread_id, handled_at")
+      .in("thread_id", emails.items.map((i) => i.threadId));
+    const handled = new Map((states ?? []).map((s) => [s.thread_id, s.handled_at as string | null]));
+    const todo = emails.items.filter((i) => {
+      const h = handled.get(i.threadId);
+      return !(h && new Date(h).getTime() >= new Date(i.date).getTime());
+    });
+    emailCount = todo.length;
+    emailTop = todo.slice(0, 3);
+  }
+
+  return (
+    <>
+          {emails.status === "not_connected" || emails.status === "needs_gmail" ? (
+            <Empty>Connecte Gmail depuis la page Emails pour voir ceux qui attendent ta réponse.</Empty>
+          ) : emails.status === "error" ? (
+            <Empty>{emails.message}</Empty>
+          ) : emailCount === 0 ? (
+            <Empty>Aucun email n&apos;attend ta réponse. 🏝️</Empty>
+          ) : (
+            <>
+              <p className="mb-2 text-sm text-muted">
+                <span className="text-2xl font-extrabold text-ocean-900">{emailCount}</span> email{emailCount > 1 ? "s" : ""} attend
+                {emailCount > 1 ? "ent" : ""} ta réponse
+              </p>
+              <ul className="space-y-1 text-sm">
+                {emailTop.map((e) => (
+                  <li key={e.threadId} className="truncate">
+                    <a href={e.link} target="_blank" rel="noreferrer" className="hover:underline">
+                      <span className="font-semibold">{e.fromName}</span> · {e.subject}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+    </>
   );
 }

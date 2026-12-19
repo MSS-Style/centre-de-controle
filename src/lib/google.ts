@@ -1,4 +1,5 @@
 import "server-only";
+import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
 import { decrypt, encrypt } from "@/lib/crypto";
 
@@ -95,15 +96,15 @@ export async function saveConnectionFromCode(code: string, redirectUri: string) 
 
 export type GoogleConnection = { email: string; scopes: string[] };
 
-export async function getConnection(): Promise<GoogleConnection | null> {
+export const getConnection = cache(async function getConnection(): Promise<GoogleConnection | null> {
   const supabase = await createClient();
   const { data } = await supabase.from("google_connections").select("google_email, scopes").maybeSingle();
   if (!data) return null;
   return { email: data.google_email, scopes: data.scopes.split(" ").filter(Boolean) };
-}
+});
 
 /** Jeton d'accès valide, rafraîchi automatiquement côté serveur si besoin. */
-export async function getAccessToken(): Promise<string | null> {
+export const getAccessToken = cache(async function getAccessToken(): Promise<string | null> {
   const supabase = await createClient();
   const { data } = await supabase
     .from("google_connections")
@@ -126,7 +127,7 @@ export async function getAccessToken(): Promise<string | null> {
     })
     .eq("user_id", data.user_id);
   return t.access_token;
-}
+});
 
 /** Supprime la connexion et révoque l'accès chez Google. */
 export async function disconnect() {
@@ -175,7 +176,7 @@ type CalendarInfo = { id: string; summary: string; selected?: boolean; primary?:
 /** Les agendas de musculation sont ceux dont le nom commence par « Musculation » (ex. « Musculation Claire »). */
 export const isMuscuCalendar = (name: string) => /^\s*musculation\b/i.test(name);
 
-async function calendarContext(): Promise<{ headers: Record<string, string>; calendars: CalendarInfo[] } | { error: string } | null> {
+const calendarContext = cache(async function calendarContext(): Promise<{ headers: Record<string, string>; calendars: CalendarInfo[] } | { error: string } | null> {
   let token: string | null;
   try {
     token = await getAccessToken();
@@ -189,9 +190,23 @@ async function calendarContext(): Promise<{ headers: Record<string, string>; cal
     return { error: listRes.status === 403 ? "Accès à l'agenda refusé : reconnecte ton agenda." : "Google Agenda est indisponible." };
   }
   return { headers, calendars: ((await listRes.json()).items ?? []) as CalendarInfo[] };
-}
+});
+
+// Mémoire courte (1 min) des événements lus, pour ne pas réinterroger Google à chaque page.
+const eventsMemo = new Map<string, { at: number; events: GEvent[] }>();
+const EVENTS_MS = 60 * 1000;
 
 async function eventsOf(headers: Record<string, string>, calId: string, timeMin: string, timeMax: string): Promise<GEvent[]> {
+  const key = `${calId}|${timeMin}|${timeMax}`;
+  const hit = eventsMemo.get(key);
+  if (hit && Date.now() - hit.at < EVENTS_MS) return hit.events;
+  const events = await fetchEvents(headers, calId, timeMin, timeMax);
+  if (eventsMemo.size > 200) eventsMemo.clear();
+  eventsMemo.set(key, { at: Date.now(), events });
+  return events;
+}
+
+async function fetchEvents(headers: Record<string, string>, calId: string, timeMin: string, timeMax: string): Promise<GEvent[]> {
   const params = new URLSearchParams({ timeMin, timeMax, singleEvents: "true", orderBy: "startTime", maxResults: "250" });
   const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?${params}`, {
     headers,

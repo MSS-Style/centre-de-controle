@@ -1,4 +1,5 @@
 import "server-only";
+import { cache } from "react";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 
@@ -12,7 +13,8 @@ export type CurrentUser = {
 
 // Lit l'utilisateur connecté, son profil et son foyer.
 // Redirige vers /login si personne n'est connecté.
-export async function getCurrentUser(): Promise<CurrentUser> {
+// cache() : lu une seule fois par affichage de page, même si la mise en page et la page le demandent.
+export const getCurrentUser = cache(async function getCurrentUser(): Promise<CurrentUser> {
   const supabase = await createClient();
   const { data: auth } = await supabase.auth.getUser();
   const user = auth.user;
@@ -37,4 +39,4 @@ export async function getCurrentUser(): Promise<CurrentUser> {
     avatarUrl: profile?.avatar_url ?? null,
     household,
   };
-}
+});

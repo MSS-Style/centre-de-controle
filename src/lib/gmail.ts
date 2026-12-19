@@ -5,7 +5,7 @@ import { GOOGLE_SCOPES, GoogleAuthError, getAccessToken, getConnection } from "@
 // Les emails ne sont PAS enregistrés dans notre base : on les relit à chaque visite.
 
 export const EMAIL_WINDOW_DAYS = 21;
-const MAX_THREADS = 60;
+const MAX_THREADS = 40;
 
 export type EmailItem = {
   threadId: string;
@@ -101,7 +101,8 @@ function normalizeAddress(addr: string) {
   return `${l}@${d}`;
 }
 
-function judge(m: GMessage, isMe: (addr: string) => boolean): Verdict {
+/** Règles sur les en-têtes seulement (pas besoin de lire le corps). */
+function judgeHeaders(m: GMessage, isMe: (addr: string) => boolean): Verdict {
   const from = parseFrom(header(m, "From"));
   const [local] = from.email.split("@");
   if (!from.email || isMe(from.email)) return { keep: false, reason: "envoyé par toi" };
@@ -111,9 +112,12 @@ function judge(m: GMessage, isMe: (addr: string) => boolean): Verdict {
   const auto = header(m, "Auto-Submitted");
   if (auto && auto.toLowerCase() !== "no") return { keep: false, reason: "envoi automatique" };
   if (!addresses(header(m, "To")).some(isMe)) return { keep: false, reason: "pas adressé directement" };
-  const text = `${header(m, "Subject")}\n${ownText(bodyText(m.payload)) || m.snippet || ""}`;
-  if (!ASKS_REPLY.test(text)) return { keep: false, reason: "pas de demande de réponse" };
   return { keep: true };
+}
+
+/** Le message demande-t-il une réponse ? (lit le corps, sans la citation des anciens messages) */
+function asksReply(m: GMessage) {
+  return ASKS_REPLY.test(`${header(m, "Subject")}\n${ownText(bodyText(m.payload)) || m.snippet || ""}`);
 }
 
 // ---------- Lecture Gmail ----------
@@ -140,13 +144,24 @@ async function gmail<T>(token: string, path: string): Promise<T> {
   }
 }
 
-// Résultat gardé 2 minutes, pour ne pas relire Gmail à chaque clic (« Traité », note…).
+// Mémoire côté serveur, pour ménager la limite de lecture de Google :
+// - la liste complète est gardée 3 minutes ;
+// - chaque conversation déjà analysée n'est relue que si elle a changé (historyId).
 const cache = new Map<string, { at: number; result: EmailResult }>();
-const CACHE_MS = 2 * 60 * 1000;
+const inFlight = new Map<string, Promise<EmailResult>>();
+const threadMemo = new Map<string, { historyId: string; item: EmailItem | null }>();
+const CACHE_MS = 3 * 60 * 1000;
+const HEADERS = ["From", "To", "Subject", "List-Unsubscribe", "List-Id", "Precedence", "Auto-Submitted"];
 
-async function inBatches<T, R>(list: T[], size: number, fn: (t: T) => Promise<R>): Promise<R[]> {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Exécute les lectures par petits paquets, avec une pause entre chaque, pour rester sous la limite de Google. */
+async function paced<T, R>(list: T[], size: number, pauseMs: number, fn: (t: T) => Promise<R>): Promise<R[]> {
   const out: R[] = [];
-  for (let i = 0; i < list.length; i += size) out.push(...(await Promise.all(list.slice(i, i + size).map(fn))));
+  for (let i = 0; i < list.length; i += size) {
+    if (i > 0) await sleep(pauseMs);
+    out.push(...(await Promise.all(list.slice(i, i + size).map(fn))));
+  }
   return out;
 }
 
@@ -159,7 +174,12 @@ export async function listEmailsToHandle(opts: { fresh?: boolean } = {}): Promis
   const key = connection.email;
   const hit = cache.get(key);
   if (!opts.fresh && hit && Date.now() - hit.at < CACHE_MS) return hit.result;
-  const result = await readGmail(connection);
+  // Une seule lecture à la fois par compte, même si la page est demandée deux fois.
+  const running = inFlight.get(key);
+  if (running) return running;
+  const p = readGmail(connection).finally(() => inFlight.delete(key));
+  inFlight.set(key, p);
+  const result = await p;
   if (result.status === "ok" && !result.partial) cache.set(key, { at: Date.now(), result });
   return result;
 }
@@ -182,43 +202,54 @@ async function readGmail(connection: { email: string }): Promise<EmailResult> {
     const isMe = (addr: string) => mine.has(normalizeAddress(addr));
 
     const q = `in:inbox newer_than:${EMAIL_WINDOW_DAYS}d -category:promotions -category:social -category:forums`;
-    const list = await gmail<{ threads?: { id: string }[] }>(token, `threads?${new URLSearchParams({ q, maxResults: String(MAX_THREADS) })}`);
-    const ids = (list.threads ?? []).map((t) => t.id);
+    const list = await gmail<{ threads?: { id: string; historyId: string }[] }>(
+      token,
+      `threads?${new URLSearchParams({ q, maxResults: String(MAX_THREADS) })}`,
+    );
+    const threads = list.threads ?? [];
+    const toRead = threads.filter((t) => threadMemo.get(`${connection.email}:${t.id}`)?.historyId !== t.historyId);
 
     let failed = 0;
-    const threads = await inBatches(ids, 4, (id) =>
-      gmail<{ id: string; messages?: GMessage[] }>(token!, `threads/${id}?format=full`).catch((e) => {
-        failed++;
-        if (isRateLimit(e) && failed === 1) console.error("Gmail : limite de lecture atteinte");
-        return null;
-      }),
-    );
+    const metaParams = new URLSearchParams({ format: "metadata" });
+    for (const h of HEADERS) metaParams.append("metadataHeaders", h);
 
-    const items: EmailItem[] = [];
-    for (const t of threads) {
-      const msgs = (t?.messages ?? []).filter((m) => !m.labelIds?.includes("DRAFT"));
-      if (!t || msgs.length === 0) continue;
-      msgs.sort((a, b) => Number(a.internalDate ?? 0) - Number(b.internalDate ?? 0));
-      const last = msgs[msgs.length - 1];
-      // Tu as répondu dans le fil : le dernier message est de toi.
-      if (last.labelIds?.includes("SENT") || isMe(parseFrom(header(last, "From")).email)) continue;
-      if (!judge(last, isMe).keep) continue;
-      const from = parseFrom(header(last, "From"));
-      items.push({
-        threadId: t.id,
-        subject: header(last, "Subject") || "(Sans objet)",
-        fromName: from.name,
-        fromEmail: from.email,
-        date: new Date(Number(last.internalDate ?? Date.now())).toISOString(),
-        snippet: (last.snippet ?? "").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&"),
-        link: `https://mail.google.com/mail/?authuser=${encodeURIComponent(profile.emailAddress)}#inbox/${t.id}`,
-      });
-    }
+    await paced(toRead, 5, 400, async (t) => {
+      try {
+        const th = await gmail<{ messages?: GMessage[] }>(token!, `threads/${t.id}?${metaParams}`);
+        const msgs = (th.messages ?? []).filter((m) => !m.labelIds?.includes("DRAFT"));
+        msgs.sort((a, b) => Number(a.internalDate ?? 0) - Number(b.internalDate ?? 0));
+        const last = msgs[msgs.length - 1];
+        let item: EmailItem | null = null;
+        // Tu as répondu dans le fil (dernier message de toi) ou email non « humain » : rien à lire de plus.
+        if (last && !last.labelIds?.includes("SENT") && judgeHeaders(last, isMe).keep) {
+          const full = await gmail<GMessage>(token!, `messages/${last.id}?format=full`);
+          if (asksReply(full)) {
+            const from = parseFrom(header(last, "From"));
+            item = {
+              threadId: t.id,
+              subject: header(last, "Subject") || "(Sans objet)",
+              fromName: from.name,
+              fromEmail: from.email,
+              date: new Date(Number(last.internalDate ?? Date.now())).toISOString(),
+              snippet: (last.snippet ?? "").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&"),
+              link: `https://mail.google.com/mail/?authuser=${encodeURIComponent(profile.emailAddress)}#inbox/${t.id}`,
+            };
+          }
+        }
+        threadMemo.set(`${connection.email}:${t.id}`, { historyId: t.historyId, item });
+      } catch (e) {
+        failed++;
+        if (!isRateLimit(e)) console.warn("Gmail : conversation illisible", e instanceof GmailError ? e.status : e);
+      }
+    });
+
+    const items = threads.map((t) => threadMemo.get(`${connection.email}:${t.id}`)?.item).filter((i): i is EmailItem => !!i);
     items.sort((a, b) => b.date.localeCompare(a.date));
-    return { status: "ok", account: profile.emailAddress, items, scanned: ids.length - failed, partial: failed > 0 };
+    return { status: "ok", account: profile.emailAddress, items, scanned: threads.length - failed, partial: failed > 0 };
   } catch (e) {
-    if (e instanceof GmailError) console.error("Gmail :", e.status, e.body.slice(0, 500));
-    else console.error("Gmail :", e);
+    // console.warn et non console.error : ne pas ouvrir la fenêtre d'erreur de Next.js pour un souci passager.
+    if (e instanceof GmailError) console.warn("Gmail :", e.status, e.body.slice(0, 300));
+    else console.warn("Gmail :", e);
     if (isRateLimit(e)) return { status: "error", message: "Google limite le nombre de lectures par minute. Patiente une minute puis recharge la page." };
     if (e instanceof GmailError && e.status === 403) {
       if (/accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(e.body))

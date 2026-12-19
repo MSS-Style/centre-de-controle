@@ -29,7 +29,7 @@ type NavItem = { href: string; label: string; icon: LucideIcon; color: string };
 const NAV: NavItem[] = [
   { href: "/", label: "Aujourd'hui", icon: Compass, color: "text-terracotta-500" },
   { href: "/planning", label: "Planning", icon: MapIcon, color: "text-ocean-500" },
-  { href: "/musculation", label: "Musculation", icon: Dumbbell, color: "text-sunset-via" },
+  { href: "/musculation", label: "Musculation", icon: Dumbbell, color: "text-amber-500" },
   { href: "/taches", label: "Tâches", icon: ListChecks, color: "text-lagoon-500" },
   { href: "/emails", label: "Emails", icon: Mail, color: "text-ocean-700" },
   { href: "/projets", label: "Projets", icon: Luggage, color: "text-sunset-to" },
@@ -127,13 +127,37 @@ export function Sidebar({ displayName, avatarUrl, householdName, projects }: Pro
   return (
     <>
       {/* Barre du haut, uniquement sur téléphone */}
-      <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-sand-200 bg-sand-50/95 px-4 py-3 backdrop-blur lg:hidden">
+      <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-sand-200 bg-sand-50/95 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] backdrop-blur lg:hidden">
         <button type="button" onClick={() => setOpen(true)} className="rounded-lg p-1.5 hover:bg-white" aria-label="Ouvrir le menu">
           <Menu className="h-6 w-6" />
         </button>
         <Plane className="h-5 w-5 text-terracotta-500" aria-hidden />
         <span className="font-extrabold">Centre de contrôle</span>
       </header>
+
+      {/* Barre d'onglets en bas, uniquement sur téléphone (accès en un pouce) */}
+      <nav
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-sand-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
+        aria-label="Onglets"
+      >
+        <ul className="grid grid-cols-5">
+          {NAV.filter((n) => n.href !== "/projets").map(({ href, label, icon: Icon, color }) => {
+            const active = isActive(href);
+            return (
+              <li key={href}>
+                <Link
+                  href={href}
+                  aria-current={active ? "page" : undefined}
+                  className={`flex flex-col items-center gap-0.5 py-2 text-[11px] font-semibold ${active ? "text-ink" : "text-muted"}`}
+                >
+                  <Icon className={`h-5 w-5 ${active ? color : ""}`} aria-hidden />
+                  {label === "Aujourd'hui" ? "Auj." : label === "Musculation" ? "Muscu" : label}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      </nav>
 
       {/* Barre latérale fixe sur ordinateur */}
       <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 border-r border-sand-200 bg-sand-100 lg:block">{content}</aside>

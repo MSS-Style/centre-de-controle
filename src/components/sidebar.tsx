@@ -2,7 +2,10 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState } from "react";
+import { useState, useTransition } from "react";
+import { colorOf, type SidebarProject } from "@/lib/project-style";
+import { ProjectIcon } from "@/components/project-icon";
+import { reorderProjects } from "@/app/(app)/projets/actions";
 import {
   Compass,
   Map as MapIcon,
@@ -16,6 +19,7 @@ import {
   Menu,
   X,
   Plane,
+  Users,
   type LucideIcon,
 } from "lucide-react";
 
@@ -31,13 +35,18 @@ const NAV: NavItem[] = [
   { href: "/projets", label: "Projets", icon: Luggage, color: "text-sunset-to" },
 ];
 
-type Props = { displayName: string; avatarUrl: string | null; householdName: string | null };
+type Props = { displayName: string; avatarUrl: string | null; householdName: string | null; projects: SidebarProject[] };
 
-export function Sidebar({ displayName, avatarUrl, householdName }: Props) {
+export function Sidebar({ displayName, avatarUrl, householdName, projects }: Props) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
 
-  const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname.startsWith(href));
+  const isActive = (href: string) => {
+    if (href === "/") return pathname === "/";
+    // Un onglet projet est surligné à part : « Projets » ne l'est que pour la liste.
+    if (href === "/projets") return pathname === "/projets" || pathname === "/projets/nouveau";
+    return pathname.startsWith(href);
+  };
 
   const content = (
     <div className="flex h-full flex-col">
@@ -73,15 +82,14 @@ export function Sidebar({ displayName, avatarUrl, householdName }: Props) {
 
         <div className="mt-6">
           <p className="px-3 text-xs font-bold uppercase tracking-wider text-muted">Mes onglets projet</p>
-          <p className="px-3 pt-2 text-sm text-muted">Aucun pour l&apos;instant.</p>
-          <button
-            type="button"
-            disabled
-            title="Disponible en phase 3"
-            className="mt-2 flex w-full items-center gap-2 rounded-xl border border-dashed border-sand-200 px-3 py-2 text-sm font-semibold text-muted opacity-70"
+          <ProjectTabs projects={projects} pathname={pathname} onNavigate={() => setOpen(false)} />
+          <Link
+            href="/projets/nouveau"
+            onClick={() => setOpen(false)}
+            className="mt-2 flex w-full items-center gap-2 rounded-xl border border-dashed border-sand-200 px-3 py-2 text-sm font-semibold text-ocean-700 hover:bg-white/70"
           >
             <Plus className="h-4 w-4" aria-hidden /> Nouvel onglet
-          </button>
+          </Link>
         </div>
       </nav>
 
@@ -148,5 +156,66 @@ export function Sidebar({ displayName, avatarUrl, householdName }: Props) {
         </div>
       )}
     </>
+  );
+}
+
+// Onglets projet : cliquer pour ouvrir, glisser-déposer pour réordonner (ordinateur).
+function ProjectTabs({ projects, pathname, onNavigate }: { projects: SidebarProject[]; pathname: string; onNavigate: () => void }) {
+  const [order, setOrder] = useState<SidebarProject[] | null>(null);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [, start] = useTransition();
+  const list = order ?? projects;
+
+  if (projects.length === 0) return <p className="px-3 pt-2 text-sm text-muted">Aucun pour l&apos;instant.</p>;
+
+  function onDragOver(e: React.DragEvent, overId: string) {
+    e.preventDefault();
+    if (!dragId || dragId === overId) return;
+    const next = [...list];
+    const from = next.findIndex((p) => p.id === dragId);
+    const to = next.findIndex((p) => p.id === overId);
+    next.splice(to, 0, next.splice(from, 1)[0]);
+    setOrder(next);
+  }
+
+  function onDrop() {
+    setDragId(null);
+    if (order) start(async () => {
+      await reorderProjects(order.map((p) => p.id));
+      setOrder(null);
+    });
+  }
+
+  return (
+    <ul className="mt-2 space-y-1">
+      {list.map((p) => {
+        const c = colorOf(p.color);
+              const active = pathname === `/projets/${p.id}`;
+        return (
+          <li
+            key={p.id}
+            draggable
+            onDragStart={() => setDragId(p.id)}
+            onDragOver={(e) => onDragOver(e, p.id)}
+            onDrop={onDrop}
+            onDragEnd={onDrop}
+            className={dragId === p.id ? "opacity-50" : ""}
+          >
+            <Link
+              href={`/projets/${p.id}`}
+              onClick={onNavigate}
+              aria-current={active ? "page" : undefined}
+              className={`flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-semibold transition ${
+                active ? "bg-white text-ink shadow-sm ring-1 ring-sand-200" : "text-ink/80 hover:bg-white/70"
+              }`}
+            >
+              <ProjectIcon icon={p.icon} className={`h-4 w-4 shrink-0 ${c.text}`} />
+              <span className="flex-1 truncate">{p.title}</span>
+              {p.shared && <Users className="h-3.5 w-3.5 shrink-0 text-lagoon-700" aria-label="Partagé" />}
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

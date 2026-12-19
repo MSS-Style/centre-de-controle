@@ -161,6 +161,7 @@ type GEvent = {
   id: string;
   status?: string;
   summary?: string;
+  description?: string;
   location?: string;
   htmlLink?: string;
   start?: { date?: string; dateTime?: string };
@@ -169,46 +170,109 @@ type GEvent = {
 
 export type CalendarResult = { events: CalendarEvent[]; error?: string };
 
-/** Événements de tous les agendas cochés dans Google, entre deux instants. */
-export async function listCalendarEvents(timeMin: string, timeMax: string): Promise<CalendarResult> {
+type CalendarInfo = { id: string; summary: string; selected?: boolean; primary?: boolean };
+
+/** Les agendas de musculation sont ceux dont le nom commence par « Musculation » (ex. « Musculation Claire »). */
+export const isMuscuCalendar = (name: string) => /^\s*musculation\b/i.test(name);
+
+async function calendarContext(): Promise<{ headers: Record<string, string>; calendars: CalendarInfo[] } | { error: string } | null> {
   let token: string | null;
   try {
     token = await getAccessToken();
   } catch (e) {
-    return { events: [], error: e instanceof GoogleAuthError ? "L'accès Google a expiré : reconnecte ton agenda." : "Google Agenda est indisponible." };
+    return { error: e instanceof GoogleAuthError ? "L'accès Google a expiré : reconnecte ton agenda." : "Google Agenda est indisponible." };
   }
-  if (!token) return { events: [] };
+  if (!token) return null;
   const headers = { Authorization: `Bearer ${token}` };
-
   const listRes = await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader", { headers, cache: "no-store" });
   if (!listRes.ok) {
-    return { events: [], error: listRes.status === 403 ? "Accès à l'agenda refusé : reconnecte ton agenda." : "Google Agenda est indisponible." };
+    return { error: listRes.status === 403 ? "Accès à l'agenda refusé : reconnecte ton agenda." : "Google Agenda est indisponible." };
   }
-  const calendars = ((await listRes.json()).items ?? []) as { id: string; summary: string; selected?: boolean; primary?: boolean }[];
-  const chosen = calendars.filter((c) => c.selected || c.primary).slice(0, 15);
+  return { headers, calendars: ((await listRes.json()).items ?? []) as CalendarInfo[] };
+}
+
+async function eventsOf(headers: Record<string, string>, calId: string, timeMin: string, timeMax: string): Promise<GEvent[]> {
+  const params = new URLSearchParams({ timeMin, timeMax, singleEvents: "true", orderBy: "startTime", maxResults: "250" });
+  const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?${params}`, {
+    headers,
+    cache: "no-store",
+  });
+  if (!res.ok) return [];
+  return (((await res.json()).items ?? []) as GEvent[]).filter((e) => e.status !== "cancelled" && (e.start?.date || e.start?.dateTime));
+}
+
+/** Événements de tous les agendas cochés dans Google, entre deux instants (hors agendas « Musculation… », gérés à part). */
+export async function listCalendarEvents(timeMin: string, timeMax: string): Promise<CalendarResult> {
+  const ctx = await calendarContext();
+  if (!ctx) return { events: [] };
+  if ("error" in ctx) return { events: [], error: ctx.error };
+  const chosen = ctx.calendars.filter((c) => (c.selected || c.primary) && !isMuscuCalendar(c.summary)).slice(0, 15);
 
   const results = await Promise.all(
-    chosen.map(async (cal) => {
-      const params = new URLSearchParams({ timeMin, timeMax, singleEvents: "true", orderBy: "startTime", maxResults: "250" });
-      const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?${params}`, {
-        headers,
-        cache: "no-store",
-      });
-      if (!res.ok) return [];
-      const items = ((await res.json()).items ?? []) as GEvent[];
-      return items
-        .filter((e) => e.status !== "cancelled" && (e.start?.date || e.start?.dateTime))
-        .map<CalendarEvent>((e) => ({
-          id: `${cal.id}:${e.id}`,
-          title: e.summary || "(Sans titre)",
-          start: e.start!.dateTime ?? e.start!.date!,
-          end: e.end?.dateTime ?? e.end?.date ?? e.start!.dateTime ?? e.start!.date!,
-          allDay: !e.start!.dateTime,
-          calendar: cal.primary ? "Agenda principal" : cal.summary,
-          location: e.location,
-          link: e.htmlLink,
-        }));
-    }),
+    chosen.map(async (cal) =>
+      (await eventsOf(ctx.headers, cal.id, timeMin, timeMax)).map<CalendarEvent>((e) => ({
+        id: `${cal.id}:${e.id}`,
+        title: e.summary || "(Sans titre)",
+        start: e.start!.dateTime ?? e.start!.date!,
+        end: e.end?.dateTime ?? e.end?.date ?? e.start!.dateTime ?? e.start!.date!,
+        allDay: !e.start!.dateTime,
+        calendar: cal.primary ? "Agenda principal" : cal.summary,
+        location: e.location,
+        link: e.htmlLink,
+      })),
+    ),
   );
   return { events: results.flat() };
+}
+
+// ---------- Séances de musculation écrites dans Google Agenda ----------
+export type MuscuEvent = {
+  calendarId: string;
+  eventId: string;
+  calendarName: string; // ex. « Musculation Claire »
+  person: string; // ex. « Claire »
+  title: string; // ex. « Séance A (45–60 min) »
+  date: string; // AAAA-MM-JJ (Paris)
+  description: string;
+  link?: string;
+};
+
+function toMuscuEvent(cal: CalendarInfo, e: GEvent): MuscuEvent {
+  const person = cal.summary.replace(/^\s*musculation\s*/i, "").trim();
+  const raw = e.summary || "Séance";
+  // Retire « — Musculation Claire » du titre : « Séance A — Musculation Claire (15–25 min) » → « Séance A (15–25 min) ».
+  const title = raw.replace(/\s*[—–-]\s*musculation\s+[^()]*/i, " ").replace(/\s+/g, " ").trim() || raw;
+  const start = e.start!.date ?? e.start!.dateTime!;
+  const date = e.start!.date
+    ? start
+    : new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris" }).format(new Date(start));
+  return { calendarId: cal.id, eventId: e.id, calendarName: cal.summary, person, title, date, description: e.description ?? "", link: e.htmlLink };
+}
+
+/** Séances des agendas « Musculation… » entre deux instants. */
+export async function listMuscuEvents(timeMin: string, timeMax: string): Promise<{ events: MuscuEvent[]; error?: string }> {
+  const ctx = await calendarContext();
+  if (!ctx) return { events: [] };
+  if ("error" in ctx) return { events: [], error: ctx.error };
+  const cals = ctx.calendars.filter((c) => isMuscuCalendar(c.summary)).slice(0, 10);
+  const results = await Promise.all(
+    cals.map(async (cal) => (await eventsOf(ctx.headers, cal.id, timeMin, timeMax)).map((e) => toMuscuEvent(cal, e))),
+  );
+  return { events: results.flat().sort((a, b) => a.date.localeCompare(b.date)) };
+}
+
+/** Une séance précise, pour la copier dans l'appli. */
+export async function getMuscuEvent(calendarId: string, eventId: string): Promise<MuscuEvent | null> {
+  const ctx = await calendarContext();
+  if (!ctx || "error" in ctx) return null;
+  const cal = ctx.calendars.find((c) => c.id === calendarId);
+  if (!cal || !isMuscuCalendar(cal.summary)) return null;
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+    { headers: ctx.headers, cache: "no-store" },
+  );
+  if (!res.ok) return null;
+  const e = (await res.json()) as GEvent;
+  if (e.status === "cancelled" || !(e.start?.date || e.start?.dateTime)) return null;
+  return toMuscuEvent(cal, e);
 }

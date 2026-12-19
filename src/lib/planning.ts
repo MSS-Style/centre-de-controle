@@ -1,9 +1,33 @@
 import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { listCalendarEvents } from "@/lib/google";
+import { googleKey, listMyGoogleWorkouts } from "@/lib/muscu-google";
 import { addDays, parisDate, parisToUtc } from "@/lib/dates";
 
-export type ItemType = "travail" | "rdv" | "muscu" | "echeance";
+export type ItemType = "travail" | "travail_autre" | "couple" | "rdv" | "muscu" | "echeance" | "ferie";
+
+const simplify = (s: string) =>
+  s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+/**
+ * Couleur d'un événement Google selon le nom de son agenda :
+ * « Travail <ton prénom> » → ton travail ; « Travail <autre> » → travail du conjoint ;
+ * un nom avec « et » ou « & » (ex. « Mouloud et Claire ») → à deux ; jours fériés → gris ; le reste → RDV.
+ */
+export function typeOfCalendar(calendarName: string, displayName: string): ItemType {
+  const name = simplify(calendarName);
+  const first = simplify(displayName.split(/\s+/)[0] ?? "");
+  if (/feries|fetes|holiday/.test(name)) return "ferie";
+  if (/^\s*travail\b/.test(name)) {
+    const who = name.replace(/^\s*travail\s*/, "").trim();
+    return !who || (first && who.split(/\s+/).includes(first)) ? "travail" : "travail_autre";
+  }
+  if (/\s(et|&)\s/.test(` ${name} `)) return "couple";
+  return "rdv";
+}
 
 export type PlanningItem = {
   id: string;
@@ -23,7 +47,7 @@ export type PlanningItem = {
 export type PlanningData = { items: PlanningItem[]; googleError?: string; googleConnected: boolean };
 
 /** Tout ce qui se passe entre deux jours (inclus) : travail, RDV Google, muscu, échéances de projets. */
-export async function getPlanning(from: string, to: string, userId: string): Promise<PlanningData> {
+export async function getPlanning(from: string, to: string, userId: string, displayName = ""): Promise<PlanningData> {
   const supabase = await createClient();
   const fromUtc = parisToUtc(from);
   const toUtc = parisToUtc(addDays(to, 1));
@@ -37,7 +61,7 @@ export async function getPlanning(from: string, to: string, userId: string): Pro
       .order("starts_at"),
     supabase
       .from("workouts")
-      .select("id, owner_id, title, scheduled_on, completed_at, visibility, profiles(display_name)")
+      .select("id, owner_id, title, scheduled_on, completed_at, visibility, google_event_id, profiles(display_name)")
       .gte("scheduled_on", from)
       .lte("scheduled_on", to)
       .eq("is_template", false),
@@ -102,15 +126,30 @@ export async function getPlanning(from: string, to: string, userId: string): Pro
   const googleConnected = !!conn.data?.scopes.includes("calendar");
   let googleError: string | undefined;
   if (googleConnected) {
-    const res = await listCalendarEvents(fromUtc, toUtc);
+    const [res, muscu] = await Promise.all([listCalendarEvents(fromUtc, toUtc), listMyGoogleWorkouts(fromUtc, toUtc, displayName)]);
     googleError = res.error;
+    // Séances de muscu Google pas encore copiées dans l'appli : affichées en « Muscu », un clic les copie.
+    const imported = new Set((workouts.data ?? []).map((w) => w.google_event_id).filter(Boolean));
+    for (const m of muscu.events) {
+      if (imported.has(googleKey(m))) continue;
+      items.push({
+        id: `muscu-g-${googleKey(m)}`,
+        type: "muscu",
+        title: m.title,
+        date: m.date,
+        endDate: m.date,
+        allDay: true,
+        href: `/api/muscu/import?${new URLSearchParams({ cal: m.calendarId, event: m.eventId })}`,
+        detail: "Depuis Google Agenda",
+      });
+    }
     for (const e of res.events) {
       const date = e.allDay ? e.start : parisDate(e.start);
       // Pour une journée entière, Google donne une fin exclusive (le lendemain).
       const endDate = e.allDay ? addDays(e.end, -1) : parisDate(new Date(new Date(e.end).getTime() - 1).toISOString());
       items.push({
         id: `rdv-${e.id}`,
-        type: "rdv",
+        type: typeOfCalendar(e.calendar, displayName),
         title: e.title,
         date,
         endDate: endDate < date ? date : endDate,

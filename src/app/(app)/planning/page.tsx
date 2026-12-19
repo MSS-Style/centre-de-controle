@@ -19,11 +19,15 @@ import { btnPrimary, btnSecondary } from "@/components/ui";
 
 type View = "jour" | "semaine" | "mois";
 
+// Une couleur par type, bien distinctes les unes des autres.
 const TYPE_STYLE: Record<ItemType, { label: string; chip: string; dot: string }> = {
-  travail: { label: "Travail", chip: "bg-terracotta-400/15 text-terracotta-600 ring-terracotta-400/40", dot: "bg-terracotta-500" },
-  rdv: { label: "RDV Google", chip: "bg-ocean-50 text-ocean-700 ring-ocean-500/30", dot: "bg-ocean-500" },
-  muscu: { label: "Muscu", chip: "bg-sunset-from/15 text-sunset-via ring-sunset-from/40", dot: "bg-sunset-via" },
+  travail: { label: "Mon travail", chip: "bg-terracotta-400/15 text-terracotta-600 ring-terracotta-400/40", dot: "bg-terracotta-500" },
+  travail_autre: { label: "Travail du conjoint", chip: "bg-violet-100 text-violet-800 ring-violet-300", dot: "bg-violet-500" },
+  couple: { label: "À deux", chip: "bg-pink-100 text-pink-800 ring-pink-300", dot: "bg-pink-500" },
+  rdv: { label: "RDV", chip: "bg-ocean-50 text-ocean-700 ring-ocean-500/30", dot: "bg-ocean-500" },
+  muscu: { label: "Muscu", chip: "bg-amber-100 text-amber-800 ring-amber-300", dot: "bg-amber-500" },
   echeance: { label: "Échéance projet", chip: "bg-lagoon-400/15 text-lagoon-700 ring-lagoon-500/30", dot: "bg-lagoon-500" },
+  ferie: { label: "Jour férié", chip: "bg-stone-100 text-stone-600 ring-stone-300", dot: "bg-stone-400" },
 };
 
 const GOOGLE_MESSAGES: Record<string, string> = {
@@ -65,7 +69,7 @@ export default async function PlanningPage({ searchParams }: PageProps<"/plannin
     next = addMonths(first, 1);
   }
 
-  const [{ items, googleError, googleConnected }, connection] = await Promise.all([getPlanning(from, to, user.id), getConnection()]);
+  const [{ items, googleError, googleConnected }, connection] = await Promise.all([getPlanning(from, to, user.id, user.displayName), getConnection()]);
   const href = (v: View, d: string) => `/planning?vue=${v}&date=${d}`;
   const googleMsg = typeof sp.google === "string" ? GOOGLE_MESSAGES[sp.google] : undefined;
 
@@ -231,6 +235,11 @@ function Chip({ it, day }: { it: PlanningItem; day: string }) {
     <a href={it.href} target="_blank" rel="noreferrer" className={cls}>
       {content}
     </a>
+  ) : it.href.startsWith("/api/") ? (
+    // Lien simple pour une action (copie d'une séance Google) : pas de préchargement.
+    <a href={it.href} className={cls}>
+      {content}
+    </a>
   ) : (
     <Link href={it.href} className={cls}>
       {content}
@@ -266,6 +275,8 @@ function DayList({ items, day }: { items: PlanningItem[]; day: string }) {
               <a href={it.href} target="_blank" rel="noreferrer">
                 {inner}
               </a>
+            ) : it.href.startsWith("/api/") ? (
+              <a href={it.href}>{inner}</a>
             ) : (
               <Link href={it.href}>{inner}</Link>
             )}
